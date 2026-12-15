@@ -459,3 +459,12 @@ export async function init() {
     await installProviderHooks();
     await mountSettings();
 }
+
+// SillyTavern only loads index.js as a module; it never calls exported hooks.
+jQuery(async () => {
+    try {
+        await init();
+    } catch (error) {
+        console.error('[tts-prefetch] init failed', error);
+    }
+});
