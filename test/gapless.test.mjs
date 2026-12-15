@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPrefetchController } from '../lib/controller.js';
-import { shouldKickPlayback } from '../lib/playback-kick.js';
+import { isTtsWorkerInterval, playbackKickAction, shouldKickPlayback } from '../lib/playback-kick.js';
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -148,4 +148,21 @@ test('audio that arrives after the worker has looked is played by the kick, in o
     workerTurnThenPush('p2');
     assert.deepEqual(played, ['p1', 'p2']);
     assert.equal(audioQueue.length, 0);
+});
+
+test('the first clip uses the worker timer when the ended handler does not exist yet', () => {
+    const audio = { paused: true, ended: false };
+    const ready = {
+        audio,
+        queueLength: 1,
+        processorReady: true,
+        userPaused: false,
+    };
+    assert.equal(shouldKickPlayback(ready), true);
+    assert.equal(playbackKickAction({ ...ready, hasEndedHandler: false, hasWorker: true }), 'worker');
+    assert.equal(playbackKickAction({ ...ready, hasEndedHandler: true, hasWorker: true }), 'ended');
+    assert.equal(playbackKickAction({ ...ready, queueLength: 0, hasEndedHandler: true, hasWorker: true }), 'none');
+    assert.equal(isTtsWorkerInterval(1000, 'at init (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1573:5)'), true);
+    assert.equal(isTtsWorkerInterval(1000, 'at onGenerationStarted (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1249:9)'), false);
+    assert.equal(isTtsWorkerInterval(5000, 'at init (/scripts/extensions/tts/index.js:1:1)'), false);
 });

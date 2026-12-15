@@ -16,10 +16,11 @@
 import { eventSource, event_types, saveSettingsDebounced, substituteParams } from '../../../../script.js';
 import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js';
 import { power_user } from '../../../power-user.js';
+import { invokeProviderGenerate, providerGenerateBypassed } from './lib/audio-cache.js';
 import { armAudioQueue } from './lib/audio-guard.js';
 import { captureBrowserTtsState } from './lib/capture.js';
 import { clampConcurrency, createPrefetchController } from './lib/controller.js';
-import { shouldKickPlayback } from './lib/playback-kick.js';
+import { isTtsWorkerInterval, playbackKickAction } from './lib/playback-kick.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
 import { providerImportSpecifiers, sourceSkipsIndentedCode } from './lib/tts-source.js';
 
@@ -27,21 +28,81 @@ const DISABLED_VOICE_MARKER = 'disabled';
 
 const state = {
     skipIndentedCode: false,
+    wrappedProviders: 0,
+};
+
+const statusState = {
+    worker: false,
+    last: '—',
 };
 
 const stashByProvider = new WeakMap();
 let lastProvider = null;
 let ttsAudio = null;
 let endedHandler = null;
+let workerTick = null;
+
+installTtsWorkerCapture();
 
 const controller = createPrefetchController({
-    log: (...args) => log(...args),
+    log: (...args) => {
+        rememberStatus(args[0]);
+        log(...args);
+    },
 });
 
 function log(...args) {
     if (ensureSettings().debug) {
         console.info('[tts-prefetch]', ...args);
     }
+}
+
+function rememberStatus(kind) {
+    if (kind === 'synthesize') {
+        statusState.last = 'miss';
+    } else if (kind === 'cache hit') {
+        statusState.last = 'hit';
+    } else if (kind === 'prefetch') {
+        statusState.last = 'prefetch';
+    } else if (kind === 'no queue') {
+        statusState.last = 'no queue';
+    }
+    renderStatus();
+}
+
+function renderStatus() {
+    const el = document.getElementById('tts_prefetch_status');
+    if (!el) {
+        return;
+    }
+    const worker = statusState.worker ? 'yes' : 'no';
+    el.textContent = `hooks: ${state.wrappedProviders} wrapped, worker: ${worker}, last: ${statusState.last}`;
+}
+
+/**
+ * TTS starts its 1-second worker inside `init()`, which runs after this
+ * module when our loading_order is lower. Keep the bound callback so a
+ * paragraph can be played without waiting for that timer.
+ */
+function installTtsWorkerCapture() {
+    const original = globalThis.setInterval;
+    if (typeof original !== 'function' || globalThis.__ttsPrefetchInterval) {
+        return;
+    }
+    globalThis.setInterval = function patchedSetInterval(fn, delay, ...args) {
+        const id = original.call(this, fn, delay, ...args);
+        try {
+            if (!workerTick && typeof fn === 'function' && isTtsWorkerInterval(delay, new Error().stack || '')) {
+                workerTick = () => fn(...args);
+                statusState.worker = true;
+                renderStatus();
+            }
+        } catch {
+            // Identifying the timer is optional. Playback still uses the ended handler.
+        }
+        return id;
+    };
+    globalThis.__ttsPrefetchInterval = true;
 }
 
 function ensureSettings() {
@@ -141,27 +202,32 @@ function installAudioCaptureOn(proto) {
  * one-second poll.
  */
 function schedulePlaybackKick() {
-    setTimeout(() => {
-        try {
-            if (typeof endedHandler !== 'function') {
-                return;
-            }
-            const captured = captureBrowserTtsState();
-            const audio = ttsAudio || document.getElementById('tts_audio');
-            if (!shouldKickPlayback({
-                audio,
-                queueLength: captured?.audioJobQueue?.length || 0,
-                processorReady: Boolean(captured?.audioQueueProcessorReady),
-                userPaused: Boolean(captured?.audioPaused),
-            })) {
-                return;
-            }
+    setTimeout(runPlaybackKick, 0);
+}
+
+function runPlaybackKick() {
+    try {
+        const captured = captureBrowserTtsState();
+        const audio = ttsAudio || document.getElementById('tts_audio');
+        const action = playbackKickAction({
+            audio,
+            queueLength: captured?.audioJobQueue?.length || 0,
+            processorReady: Boolean(captured?.audioQueueProcessorReady),
+            userPaused: Boolean(captured?.audioPaused),
+            hasEndedHandler: typeof endedHandler === 'function',
+            hasWorker: typeof workerTick === 'function',
+        });
+        if (action === 'ended') {
             endedHandler.call(audio, new Event('ended'));
-            log('kick playback');
-        } catch (error) {
-            log('playback kick failed', error);
+        } else if (action === 'worker') {
+            workerTick();
+        } else {
+            return;
         }
-    }, 0);
+        log('kick playback', action);
+    } catch (error) {
+        log('playback kick failed', error);
+    }
 }
 
 /**
@@ -184,6 +250,9 @@ async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
     const stashText = stashByProvider.has(provider) ? stashByProvider.get(provider) : undefined;
     stashByProvider.delete(provider);
     const captured = takeSnapshot();
+    if (!captured?.ttsJobQueue) {
+        rememberStatus('no queue');
+    }
     const ttsSettings = extension_settings.tts || {};
 
     return controller.onGenerate({
@@ -200,13 +269,8 @@ async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
         queue: captured?.ttsJobQueue || null,
         currentJob: captured?.currentTtsJob || null,
         rvcEnabled: Boolean(extension_settings.rvc?.enabled && typeof globalThis.rvcVoiceConversion === 'function'),
-        callOriginal: async (nextText, nextVoiceId, nextVoiceMapKey) => {
-            provider.__ttsPrefetchDepth = (provider.__ttsPrefetchDepth || 0) + 1;
-            try {
-                return await original.call(provider, nextText, nextVoiceId, nextVoiceMapKey);
-            } finally {
-                provider.__ttsPrefetchDepth -= 1;
-            }
+        callOriginal: (nextText, nextVoiceId, nextVoiceMapKey) => {
+            return invokeProviderGenerate(provider, original, nextText, nextVoiceId, nextVoiceMapKey);
         },
         expandJob: job => expandJob(provider, job),
         resolveVoice: piece => resolveVoice(provider, captured?.voiceMap || {}, piece),
@@ -280,13 +344,17 @@ function wrapProviderClass(Provider) {
         return;
     }
     async function wrappedGenerateTts(text, voiceId, voiceMapKey) {
-        if (this.__ttsPrefetchDepth) {
+        // Set only while the unwrapped method is still on the stack. An official
+        // queue call that arrives during the network wait must reach the cache.
+        if (providerGenerateBypassed(this)) {
             return original.call(this, text, voiceId, voiceMapKey);
         }
         return handleGenerate(this, original, text, voiceId, voiceMapKey);
     }
     wrappedGenerateTts.__ttsPrefetchWrapped = true;
     Provider.prototype.generateTts = wrappedGenerateTts;
+    state.wrappedProviders += 1;
+    renderStatus();
 }
 
 /**
@@ -311,7 +379,22 @@ function wrapProcessText(Provider) {
     Provider.prototype.__ttsProcessHooked = true;
 }
 
+async function waitForBuiltinTts() {
+    const started = Date.now();
+    while (!document.getElementById('tts_audio')) {
+        if (Date.now() - started > 10000) {
+            return false;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return true;
+}
+
 async function installProviderHooks() {
+    // Provider modules import the built-in index. Importing them before that
+    // index finishes evaluating throws, and the built-in TTS extension never
+    // starts. The audio element is appended at the end of its init.
+    await waitForBuiltinTts();
     const indexUrl = new URL('../../tts/index.js', import.meta.url);
     let source = '';
     try {
@@ -407,6 +490,7 @@ async function mountSettings() {
     }
     parent.append(root);
     bindSettings(root);
+    renderStatus();
 }
 
 function on(type, handler) {
@@ -458,9 +542,9 @@ export async function init() {
     watchCancellation();
     await installProviderHooks();
     await mountSettings();
+    renderStatus();
 }
 
-// SillyTavern only loads index.js as a module; it never calls exported hooks.
 jQuery(async () => {
     try {
         await init();

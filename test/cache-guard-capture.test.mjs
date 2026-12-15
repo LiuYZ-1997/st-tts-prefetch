@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createSynthesisCache, materializeProviderResult, replayPacked, responseFromBlob } from '../lib/audio-cache.js';
+import { createSynthesisCache, invokeProviderGenerate, materializeProviderResult, providerGenerateBypassed, replayPacked, responseFromBlob } from '../lib/audio-cache.js';
 import { armAudioQueue, shouldDropAudioJob } from '../lib/audio-guard.js';
 import { captureTtsState, isTtsDebugSnapshot } from '../lib/capture.js';
 import { shouldKickPlayback } from '../lib/playback-kick.js';
@@ -193,4 +193,23 @@ test('provider discovery follows the built-in index imports', () => {
     assert.equal(sourceSkipsIndentedCode(sillytavern), false);
     assert.deepEqual(providerImportSpecifiers(tauri), ['./grok.js', './mimo.js']);
     assert.equal(sourceSkipsIndentedCode(tauri), true);
+});
+
+test('an in-flight provider call leaves the wrapper open for the queue', async () => {
+    const provider = {};
+    let release;
+    const gate = new Promise(resolve => {
+        release = resolve;
+    });
+    let bypassDuringCall = null;
+    const original = function originalGenerate() {
+        bypassDuringCall = providerGenerateBypassed(this);
+        return gate.then(() => 'audio');
+    };
+    const pending = invokeProviderGenerate(provider, original, 'Beta', 'voice', 'Bot');
+    assert.equal(bypassDuringCall, true);
+    assert.equal(providerGenerateBypassed(provider), false);
+    release();
+    assert.equal(await pending, 'audio');
+    assert.equal(providerGenerateBypassed(provider), false);
 });

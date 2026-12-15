@@ -52,6 +52,9 @@ test('paragraph mode prefetches the next line and does not bill it twice', async
         resolveVoice: async () => ({ voiceId: 'v', voiceMapKey: 'Bot' }),
     });
     assert.equal(await textOf(first), 'First line');
+    assert.equal(queue[0].segmentText, 'nods Second line');
+    assert.equal(queue[0].segmentType, 'other');
+    assert.equal(queue[1].segmentText, 'Third line');
     assert.deepEqual(calls.slice(0, 2), ['First line', 'nods Second line']);
     assert.equal(maxActive, 2);
     const thirdIndex = calls.indexOf('Third line');
