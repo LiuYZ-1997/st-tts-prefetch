@@ -1,0 +1,8 @@
+{
+    "name": "sillytavern-tts-prefetch",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "test": "node --test test/*.test.mjs"
+    }
+}

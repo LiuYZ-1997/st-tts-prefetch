@@ -1,0 +1,13 @@
+#tts_prefetch_settings .tts_block {
+    margin: 0.45rem 0;
+}
+
+#tts_prefetch_settings small {
+    display: block;
+    opacity: 0.8;
+    margin-top: 0.25rem;
+}
+
+#tts_prefetch_concurrency {
+    width: 5rem;
+}

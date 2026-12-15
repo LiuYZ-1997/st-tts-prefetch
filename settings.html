@@ -1,0 +1,31 @@
+<div id="tts_prefetch_settings" class="extension_container">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>TTS 段落预取 / TTS Prefetch</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="tts_block">
+                <label class="checkbox_label" for="tts_prefetch_enabled">
+                    <input id="tts_prefetch_enabled" type="checkbox" />
+                    <span>启用预取 / Enable prefetch</span>
+                </label>
+                <small>
+                    第一段一合成完就开始播，后面的段落在后台提前合成。关闭后内置 TTS 保持原样。
+                    Play paragraph 1 as soon as it is ready, and synthesize the next paragraphs in the background.
+                </small>
+            </div>
+            <div class="tts_block">
+                <label for="tts_prefetch_concurrency">同时合成数 / Concurrency</label>
+                <input id="tts_prefetch_concurrency" class="text_pole" type="number" min="1" max="4" step="1" />
+                <small>1 到 4，默认 2。数字是同时进行的合成请求数，不是一次性把整条消息都请求完。Range 1–4, default 2. This caps in-flight requests.</small>
+            </div>
+            <div class="tts_block">
+                <label class="checkbox_label" for="tts_prefetch_debug">
+                    <input id="tts_prefetch_debug" type="checkbox" />
+                    <span>调试日志 / Debug log</span>
+                </label>
+            </div>
+        </div>
+    </div>
+</div>
