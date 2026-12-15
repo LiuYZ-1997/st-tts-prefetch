@@ -11,8 +11,8 @@
                     <span>启用预取 / Enable prefetch</span>
                 </label>
                 <small>
-                    第一段一合成完就开始播，后面的段落在后台提前合成。关闭后内置 TTS 保持原样。
-                    Play paragraph 1 as soon as it is ready, and synthesize the next paragraphs in the background.
+                    第一段一合成完就开始播，后面的段落在后台提前合成。回复还在生成时，已经换行的段落会先合成。关闭后内置 TTS 保持原样。
+                    Play paragraph 1 as soon as it is ready, and synthesize the next paragraphs in the background. While a reply is streaming, a paragraph is synthesized once a newline has followed it.
                 </small>
             </div>
             <div class="tts_block">
@@ -31,7 +31,7 @@
                     <span>调试日志 / Debug log</span>
                 </label>
                 <div id="tts_prefetch_status">hooks: 0 wrapped, worker: no, last: —, hedge: 0, retry: 0
-hit 0, miss 0, pre 0, join 0
+hit 0, miss 0, pre 0, join 0, stream 0
 recent: —</div>
             </div>
         </div>

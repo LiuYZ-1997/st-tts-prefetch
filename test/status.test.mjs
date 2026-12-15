@@ -13,6 +13,7 @@ test('status counts hits, misses, prefetches, and in-flight waits', () => {
         hits: 0,
         misses: 0,
         prefetches: 4,
+        streamed: 5,
         joins: 0,
         joinWaits: [],
         recent: [],
@@ -31,7 +32,7 @@ test('status counts hits, misses, prefetches, and in-flight waits', () => {
     assert.deepEqual(state.recent, ['4200j', '12h', '80m', '4h', '900j', '3h']);
     assert.equal(formatPrefetchStatus(state), [
         'hooks: 30 wrapped, worker: no (stack patchedSetInterval), last: prefetch, hedge: 3, retry: 0',
-        'hit 3, miss 4, pre 4, join 2 (4200 900)',
+        'hit 3, miss 4, pre 4, join 2 (4200 900), stream 5',
         'recent: 4200j 12h 80m 4h 900j 3h',
     ].join('\n'));
 });

@@ -13,7 +13,7 @@
  * queue still plays audio in order. We only start the provider early and reuse
  * those bytes when the queue asks for the same paragraph.
  */
-import { eventSource, event_types, saveSettingsDebounced, substituteParams } from '../../../../script.js';
+import { chat, eventSource, event_types, isStreamingEnabled, saveSettingsDebounced, streamingProcessor, substituteParams } from '../../../../script.js';
 import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js';
 import { power_user } from '../../../power-user.js';
 import { invokeProviderGenerate, providerGenerateBypassed } from './lib/audio-cache.js';
@@ -22,6 +22,8 @@ import { captureBrowserTtsState } from './lib/capture.js';
 import { clampConcurrency, createPrefetchController } from './lib/controller.js';
 import { clampHedgeSeconds } from './lib/hedge.js';
 import { installOnEndedSetter, isTtsWorkerInterval, playbackKickAction, workerMissReason } from './lib/playback-kick.js';
+import { installProviderBindCapture, looksLikeTtsProvider } from './lib/provider-bind.js';
+import { streamingPieces, streamPrefetchAllowed } from './lib/stream-prefetch.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
 import {
     entryUrlFromPage,
@@ -50,6 +52,7 @@ const statusState = {
     hits: 0,
     misses: 0,
     prefetches: 0,
+    streamed: 0,
     joins: 0,
     joinWaits: [],
     recent: [],
@@ -64,6 +67,11 @@ let workerTick = null;
 let entryFile = '';
 
 installTtsWorkerCapture();
+try {
+    installProviderBindCapture(provider => rememberProvider(provider));
+} catch (error) {
+    console.error('[tts-prefetch] provider capture failed', error);
+}
 void learnEntryFile();
 
 const controller = createPrefetchController({
@@ -88,6 +96,8 @@ function rememberStatus(args) {
     } else if (kind === 'prefetch') {
         statusState.last = 'prefetch';
         statusState.prefetches += 1;
+    } else if (kind === 'stream') {
+        statusState.streamed += 1;
     } else if (kind === 'no queue') {
         statusState.last = 'no queue';
     } else if (kind === 'hedge') {
@@ -116,6 +126,7 @@ function renderStatus() {
         hits: statusState.hits,
         misses: statusState.misses,
         prefetches: statusState.prefetches,
+        streamed: statusState.streamed,
         joins: statusState.joins,
         joinWaits: statusState.joinWaits,
         recent: statusState.recent,
@@ -223,12 +234,31 @@ function calledFromPreview() {
     return stack.includes('previewTtsVoice') || stack.includes('tts_preview');
 }
 
+let streamSerial = 0;
+let lastStreamMes = '';
+let lastStreamEnded = false;
+
 function cancel(reason) {
+    streamSerial += 1;
+    lastStreamMes = '';
+    lastStreamEnded = false;
+    if (streamTimer) {
+        clearTimeout(streamTimer);
+        streamTimer = 0;
+    }
+    streamWantEnded = false;
+    streamForce = false;
     if (lastProvider) {
         stashByProvider.delete(lastProvider);
     }
     controller.cancel();
     log('cancel', reason);
+}
+
+function rememberProvider(provider) {
+    if (looksLikeTtsProvider(provider)) {
+        lastProvider = provider;
+    }
 }
 
 function takeSnapshot() {
@@ -447,6 +477,7 @@ function wrapProviderClass(Provider) {
         return;
     }
     async function wrappedGenerateTts(text, voiceId, voiceMapKey) {
+        rememberProvider(this);
         // Set only while the unwrapped method is still on the stack. An official
         // queue call that arrives during the network wait must reach the cache.
         if (providerGenerateBypassed(this)) {
@@ -455,6 +486,7 @@ function wrapProviderClass(Provider) {
         return handleGenerate(this, original, text, voiceId, voiceMapKey);
     }
     wrappedGenerateTts.__ttsPrefetchWrapped = true;
+    wrappedGenerateTts.__ttsPrefetchOriginal = original;
     Provider.prototype.generateTts = wrappedGenerateTts;
     state.wrappedProviders += 1;
     renderStatus();
@@ -743,13 +775,152 @@ function watchCancellation() {
             cancel('stop');
         }
     }, true);
-    document.querySelector('#tts_provider')?.addEventListener('change', () => cancel('provider'));
+    const providerSelect = document.querySelector('#tts_provider');
+    // Run before the built-in handler constructs the next provider, so a bind
+    // during that construction replaces the instance we just cleared.
+    providerSelect?.addEventListener('change', () => {
+        lastProvider = null;
+    }, true);
+    providerSelect?.addEventListener('change', () => cancel('provider'));
+}
+
+/**
+ * The built-in queue asks for audio when the reply is finished. Start the
+ * paragraphs that already end in a newline while tokens are still arriving,
+ * and the last paragraph when generation ends, before that queue request.
+ * The listener must not return a promise: STREAM_TOKEN_RECEIVED is awaited
+ * by the stream loop.
+ */
+function watchStreaming() {
+    on(event_types.STREAM_TOKEN_RECEIVED, () => {
+        scheduleStreamPrefetch(false, false);
+    });
+    on(event_types.GENERATION_ENDED, () => {
+        scheduleStreamPrefetch(true, false);
+    });
+    on(event_types.GENERATION_STOPPED, () => {
+        cancel('generation stop');
+    });
+    const root = document.getElementById('chat');
+    if (root && typeof MutationObserver === 'function' && !root.__ttsPrefetchStream) {
+        const observer = new MutationObserver(() => scheduleStreamPrefetch(false, false));
+        observer.observe(root, { subtree: true, childList: true, characterData: true });
+        root.__ttsPrefetchStream = true;
+    }
+}
+
+let streamTimer = 0;
+let streamWantEnded = false;
+let streamForce = false;
+
+function scheduleStreamPrefetch(generationEnded, force) {
+    if (generationEnded) {
+        streamWantEnded = true;
+    }
+    if (force) {
+        streamForce = true;
+    }
+    if (streamTimer) {
+        if (!generationEnded) {
+            return;
+        }
+        clearTimeout(streamTimer);
+        streamTimer = 0;
+    }
+    const serial = streamSerial;
+    streamTimer = setTimeout(() => {
+        streamTimer = 0;
+        const ended = streamWantEnded;
+        const forced = streamForce;
+        streamWantEnded = false;
+        streamForce = false;
+        void runStreamPrefetch(serial, ended, forced);
+    }, streamWantEnded ? 0 : 50);
+}
+
+async function runStreamPrefetch(serial, generationEnded, force) {
+    try {
+        if (serial !== streamSerial) {
+            return;
+        }
+        const settings = ensureSettings();
+        const tts = extension_settings.tts || {};
+        const processor = streamingProcessor;
+        const message = Array.isArray(chat) && chat.length ? chat[chat.length - 1] : null;
+        const provider = lastProvider;
+        if (!streamPrefetchAllowed(message, {
+            enabled: settings.enabled,
+            ttsEnabled: Boolean(tts.enabled),
+            autoGeneration: Boolean(tts.auto_generation),
+            periodicStreaming: Boolean(tts.periodic_auto_generation && isStreamingEnabled()),
+            systemProvider: !provider || isSystemProvider(provider),
+            stopped: Boolean(processor?.isStopped),
+            quietOrImpersonate: Boolean(processor && ['quiet', 'impersonate'].includes(processor.type)),
+            generationActive: Boolean(processor && !processor.isFinished && !processor.isStopped),
+            generationEnded,
+        })) {
+            return;
+        }
+        if (!force && message.mes === lastStreamMes && generationEnded === lastStreamEnded) {
+            return;
+        }
+        const original = provider.generateTts?.__ttsPrefetchOriginal;
+        if (typeof original !== 'function') {
+            return;
+        }
+        const pieces = await streamingPieces(message.mes, {
+            ...tts,
+            rvcEnabled: Boolean(extension_settings.rvc?.enabled && typeof globalThis.rvcVoiceConversion === 'function'),
+        }, {
+            charName: message.name || '',
+            extra: message.extra,
+            substituteParams,
+            skipIndentedCode: state.skipIndentedCode,
+            separator: provider.separator || ' ... ',
+            allowName2Display: Boolean(power_user?.allow_name2_display),
+            processText: value => processTextForStream(provider, value),
+        }, { generationEnded });
+        if (serial !== streamSerial || provider !== lastProvider) {
+            return;
+        }
+        const captured = captureBrowserTtsState();
+        await controller.prefetchPieces({
+            provider,
+            pieces,
+            concurrency: settings.concurrency,
+            hedgeMs: settings.hedgeSeconds * 1000,
+            callOriginal: (text, voiceId, voiceMapKey) => {
+                return invokeProviderGenerate(provider, original, text, voiceId, voiceMapKey);
+            },
+            resolveVoice: piece => resolveVoice(provider, captured?.voiceMap || {}, piece),
+            onSlotFree: () => {
+                if (serial === streamSerial) {
+                    scheduleStreamPrefetch(generationEnded, true);
+                }
+            },
+        });
+        if (serial === streamSerial) {
+            lastStreamMes = message.mes;
+            lastStreamEnded = generationEnded;
+        }
+    } catch (error) {
+        log('stream prefetch failed', error);
+    }
+}
+
+function processTextForStream(provider, value) {
+    provider.__ttsPrefetchSkipStash = (provider.__ttsPrefetchSkipStash || 0) + 1;
+    const run = typeof provider.processText === 'function' ? provider.processText(value) : value;
+    return Promise.resolve(run).finally(() => {
+        provider.__ttsPrefetchSkipStash -= 1;
+    });
 }
 
 export async function init() {
     ensureSettings();
     installAudioCapture();
     watchCancellation();
+    watchStreaming();
     await installProviderHooks();
     await mountSettings();
     renderStatus();

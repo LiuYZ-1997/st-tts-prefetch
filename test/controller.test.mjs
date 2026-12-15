@@ -392,3 +392,121 @@ test('hedging stops once recent requests are slower than the timeout', async () 
     assert.equal(calls.filter(text => text === 'Gamma').length, 1);
     assert.equal(calls.length, before + 1);
 });
+
+test('streaming prefetch stays inside the concurrency cap and the queue reuses it', async () => {
+    const calls = [];
+    const logs = [];
+    let releaseFirst;
+    const firstGate = new Promise(resolve => {
+        releaseFirst = resolve;
+    });
+    const controller = createPrefetchController({
+        log: (...args) => logs.push(args[0]),
+    });
+    const provider = {};
+    async function callOriginal(text) {
+        calls.push(text);
+        if (text === 'Alpha') {
+            await firstGate;
+        }
+        return responseFor(text);
+    }
+    const pieces = ['Alpha', 'Beta', 'Gamma'].map(text => ({
+        text,
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+    }));
+    const request = {
+        provider,
+        pieces,
+        concurrency: 1,
+        hedgeMs: 60000,
+        callOriginal,
+        onSlotFree: () => controller.prefetchPieces(request),
+    };
+    await controller.prefetchPieces(request);
+    await delay(0);
+    assert.deepEqual(calls, ['Alpha']);
+    releaseFirst();
+    await delay(30);
+    assert.deepEqual(calls, ['Alpha', 'Beta', 'Gamma']);
+    const played = await controller.onGenerate({
+        provider,
+        text: 'Alpha',
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+        concurrency: 1,
+        hedgeMs: 60000,
+        narrateByParagraphs: true,
+        queue: [],
+        currentJob: { name: 'Bot' },
+        callOriginal,
+    });
+    assert.equal(await textOf(played), 'Alpha');
+    assert.equal(calls.filter(text => text === 'Alpha').length, 1);
+    assert.equal(logs.filter(kind => kind === 'stream').length, 3);
+    assert.equal(logs.includes('prefetch'), false);
+});
+
+test('a disabled voice is not synthesized during streaming prefetch', async () => {
+    const calls = [];
+    const controller = createPrefetchController();
+    await controller.prefetchPieces({
+        provider: {},
+        pieces: [
+            { text: 'Alpha', name: 'Bot' },
+            { text: 'Beta', name: 'Bot' },
+        ],
+        concurrency: 4,
+        hedgeMs: 60000,
+        callOriginal: async (text) => {
+            calls.push(text);
+            return responseFor(text);
+        },
+        resolveVoice: async piece => (piece.text === 'Beta' ? null : { voiceId: 'v', voiceMapKey: 'Bot' }),
+    });
+    await delay(20);
+    assert.deepEqual(calls, ['Alpha']);
+});
+
+test('cancelling a stream drops the audio so a stopped reply is requested again', async () => {
+    const calls = [];
+    let release;
+    const gate = new Promise(resolve => {
+        release = resolve;
+    });
+    const controller = createPrefetchController();
+    const provider = {};
+    async function callOriginal(text) {
+        calls.push(text);
+        if (calls.length === 1) {
+            await gate;
+        }
+        return responseFor(text);
+    }
+    await controller.prefetchPieces({
+        provider,
+        pieces: [{ text: 'Alpha', voiceId: 'v', voiceMapKey: 'Bot' }],
+        concurrency: 1,
+        hedgeMs: 60000,
+        callOriginal,
+    });
+    await delay(0);
+    controller.cancel();
+    release();
+    await delay(0);
+    const played = await controller.onGenerate({
+        provider,
+        text: 'Alpha',
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+        concurrency: 1,
+        hedgeMs: 60000,
+        narrateByParagraphs: true,
+        queue: [],
+        currentJob: { name: 'Bot' },
+        callOriginal,
+    });
+    assert.equal(await textOf(played), 'Alpha');
+    assert.equal(calls.filter(text => text === 'Alpha').length, 2);
+});
