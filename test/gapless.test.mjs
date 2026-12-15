@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPrefetchController } from '../lib/controller.js';
-import { isTtsWorkerInterval, playbackKickAction, shouldKickPlayback } from '../lib/playback-kick.js';
+import { isTtsWorkerInterval, playbackKickAction, shouldKickPlayback, workerMissReason } from '../lib/playback-kick.js';
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -165,4 +165,9 @@ test('the first clip uses the worker timer when the ended handler does not exist
     assert.equal(isTtsWorkerInterval(1000, 'at init (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1573:5)'), true);
     assert.equal(isTtsWorkerInterval(1000, 'at onGenerationStarted (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1249:9)'), false);
     assert.equal(isTtsWorkerInterval(5000, 'at init (/scripts/extensions/tts/index.js:1:1)'), false);
+    const zh2 = 'at init (http://127.0.0.1:8000/scripts/extensions/tts/index-zh2.js:1633:5)';
+    assert.equal(isTtsWorkerInterval(1000, zh2, 'index-zh2.js'), true);
+    assert.equal(isTtsWorkerInterval(1000, 'at init (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1633:5)', 'index-zh2.js'), false);
+    assert.equal(isTtsWorkerInterval(1000, 'init@tauri://localhost/scripts/extensions/tts/index.js:1633:5', 'index.js'), true);
+    assert.equal(workerMissReason(''), 'stack empty');
 });

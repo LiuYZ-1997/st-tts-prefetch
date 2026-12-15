@@ -4,7 +4,15 @@ import { createSynthesisCache, invokeProviderGenerate, materializeProviderResult
 import { armAudioQueue, shouldDropAudioJob } from '../lib/audio-guard.js';
 import { captureTtsState, isTtsDebugSnapshot } from '../lib/capture.js';
 import { shouldKickPlayback } from '../lib/playback-kick.js';
-import { providerImportSpecifiers, sourceSkipsIndentedCode } from '../lib/tts-source.js';
+import {
+    entryUrlFromPage,
+    formatPrefetchStatus,
+    manifestEntryFile,
+    providerImportSpecifiers,
+    resolveProviderModuleUrls,
+    sourceSkipsIndentedCode,
+    ttsEntryFromScriptSrc,
+} from '../lib/tts-source.js';
 
 test('a successful synthesis is shared and can be read twice', async () => {
     const cache = createSynthesisCache();
@@ -193,6 +201,45 @@ test('provider discovery follows the built-in index imports', () => {
     assert.equal(sourceSkipsIndentedCode(sillytavern), false);
     assert.deepEqual(providerImportSpecifiers(tauri), ['./grok.js', './mimo.js']);
     assert.equal(sourceSkipsIndentedCode(tauri), true);
+});
+
+test('a renamed TTS entry resolves suffixed provider files and is not imported', () => {
+    const entry = 'http://127.0.0.1:8000/scripts/extensions/tts/index-zh2.js';
+    const source = `
+        import { EdgeTtsProvider } from './edge-zh2.js';
+        import { OpenAICompatibleTtsProvider } from './openai-compatible-zh2.js';
+        import { something } from '../../../script.js';
+    `;
+    assert.equal(manifestEntryFile({ js: 'index-zh2.js' }), 'index-zh2.js');
+    assert.equal(ttsEntryFromScriptSrc(entry)?.file, 'index-zh2.js');
+    const urls = resolveProviderModuleUrls(entry, source);
+    assert.deepEqual(urls, [
+        'http://127.0.0.1:8000/scripts/extensions/tts/edge-zh2.js',
+        'http://127.0.0.1:8000/scripts/extensions/tts/openai-compatible-zh2.js',
+    ]);
+    assert.equal(urls.includes(entry), false);
+    assert.equal(urls.some(href => href.endsWith('/index.js')), false);
+});
+
+test('TauriTavern provider URLs follow the live tauri script, not the tt-ext fetch', () => {
+    const page = 'tauri://localhost/';
+    const entry = entryUrlFromPage(page, 'index.js');
+    assert.equal(entry, 'tauri://localhost/scripts/extensions/tts/index.js');
+    assert.equal(ttsEntryFromScriptSrc(entry)?.href, entry);
+    const thirdPartyModule = 'tt-ext://localhost/scripts/extensions/third-party/tts-prefetch/index.js';
+    const guessedFromOwnModule = new URL('../../tts/index.js', thirdPartyModule).href;
+    assert.equal(guessedFromOwnModule, 'tt-ext://localhost/scripts/extensions/tts/index.js');
+    const urls = resolveProviderModuleUrls(entry, `import { EdgeTtsProvider } from './edge.js';`);
+    assert.deepEqual(urls, ['tauri://localhost/scripts/extensions/tts/edge.js']);
+    assert.equal(new URL(urls[0]).protocol, 'tauri:');
+    assert.equal(ttsEntryFromScriptSrc(thirdPartyModule), null);
+    assert.equal(formatPrefetchStatus({
+        wrapped: 0,
+        hookReason: 'edge-zh2.js: Cannot access EdgeTtsProvider before initialization',
+        worker: false,
+        workerReason: 'stack empty',
+        last: '—',
+    }), 'hooks: 0 wrapped (edge-zh2.js: Cannot access EdgeTtsProvider before initialization), worker: no (stack empty), last: —');
 });
 
 test('an in-flight provider call leaves the wrapper open for the queue', async () => {

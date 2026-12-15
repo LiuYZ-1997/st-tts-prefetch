@@ -20,9 +20,16 @@ import { invokeProviderGenerate, providerGenerateBypassed } from './lib/audio-ca
 import { armAudioQueue } from './lib/audio-guard.js';
 import { captureBrowserTtsState } from './lib/capture.js';
 import { clampConcurrency, createPrefetchController } from './lib/controller.js';
-import { isTtsWorkerInterval, playbackKickAction } from './lib/playback-kick.js';
+import { isTtsWorkerInterval, playbackKickAction, workerMissReason } from './lib/playback-kick.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
-import { providerImportSpecifiers, sourceSkipsIndentedCode } from './lib/tts-source.js';
+import {
+    entryUrlFromPage,
+    formatPrefetchStatus,
+    manifestEntryFile,
+    resolveProviderModuleUrls,
+    sourceSkipsIndentedCode,
+    ttsEntryFromScriptSrc,
+} from './lib/tts-source.js';
 
 const DISABLED_VOICE_MARKER = 'disabled';
 
@@ -33,6 +40,8 @@ const state = {
 
 const statusState = {
     worker: false,
+    workerReason: '',
+    hookReason: 'waiting for tts',
     last: '—',
 };
 
@@ -41,8 +50,11 @@ let lastProvider = null;
 let ttsAudio = null;
 let endedHandler = null;
 let workerTick = null;
+/** @type {string} Live TTS entry filename (`index.js`, `index-zh2.js`, …). */
+let entryFile = '';
 
 installTtsWorkerCapture();
+void learnEntryFile();
 
 const controller = createPrefetchController({
     log: (...args) => {
@@ -75,8 +87,18 @@ function renderStatus() {
     if (!el) {
         return;
     }
-    const worker = statusState.worker ? 'yes' : 'no';
-    el.textContent = `hooks: ${state.wrappedProviders} wrapped, worker: ${worker}, last: ${statusState.last}`;
+    el.textContent = formatPrefetchStatus({
+        wrapped: state.wrappedProviders,
+        hookReason: statusState.hookReason,
+        worker: statusState.worker,
+        workerReason: statusState.workerReason,
+        last: statusState.last,
+    });
+}
+
+function shortError(error) {
+    const message = error instanceof Error ? error.message : String(error ?? '');
+    return message.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -92,10 +114,19 @@ function installTtsWorkerCapture() {
     globalThis.setInterval = function patchedSetInterval(fn, delay, ...args) {
         const id = original.call(this, fn, delay, ...args);
         try {
-            if (!workerTick && typeof fn === 'function' && isTtsWorkerInterval(delay, new Error().stack || '')) {
+            const stack = new Error().stack || '';
+            if (!workerTick && typeof fn === 'function' && isTtsWorkerInterval(delay, stack, entryFile)) {
                 workerTick = () => fn(...args);
                 statusState.worker = true;
+                statusState.workerReason = '';
                 renderStatus();
+            } else if (!workerTick && Number(delay) === 1000) {
+                const reason = workerMissReason(stack);
+                const mentionsTts = stack.includes('/tts/') || (entryFile && stack.includes(entryFile));
+                if (!statusState.workerReason || mentionsTts) {
+                    statusState.workerReason = reason;
+                    renderStatus();
+                }
             }
         } catch {
             // Identifying the timer is optional. Playback still uses the ended handler.
@@ -390,36 +421,133 @@ async function waitForBuiltinTts() {
     return true;
 }
 
+/**
+ * The manifest names the real entry (`index.js` or `index-zh2.js`) before that
+ * file calls setInterval. Fetching it does not evaluate the module.
+ */
+async function learnEntryFile() {
+    try {
+        const response = await fetch('/scripts/extensions/tts/manifest.json', { cache: 'no-store' });
+        if (!response.ok) {
+            return;
+        }
+        const file = manifestEntryFile(await response.json());
+        if (file) {
+            entryFile = file;
+        }
+    } catch {
+        // The script tag is the fallback once TTS has loaded.
+    }
+}
+
+function findTtsEntryScript() {
+    const nodes = [];
+    const byId = document.getElementById('tts-js');
+    if (byId) {
+        nodes.push(byId);
+    }
+    nodes.push(...document.scripts);
+    for (const node of nodes) {
+        const found = ttsEntryFromScriptSrc(node?.src || '');
+        if (found) {
+            return found;
+        }
+    }
+    return null;
+}
+
+/**
+ * Live entry URL. Prefer the script tag the page actually loaded (its `.src`
+ * is absolute, so a `tauri://localhost` page stays on that origin). Fall back
+ * to manifest.json `js` resolved against this page, never against this
+ * extension's import.meta.url and never against `tt-ext://`.
+ */
+async function discoverTtsEntry() {
+    const fromDom = findTtsEntryScript();
+    if (fromDom) {
+        return fromDom;
+    }
+    const response = await fetch('/scripts/extensions/tts/manifest.json', { cache: 'no-store' });
+    if (!response.ok) {
+        throw new Error(`manifest HTTP ${response.status}`);
+    }
+    const file = manifestEntryFile(await response.json());
+    if (!file) {
+        throw new Error('manifest js missing');
+    }
+    return { href: entryUrlFromPage(globalThis.location?.href || 'http://localhost/', file), file };
+}
+
 async function installProviderHooks() {
-    // Provider modules import the built-in index. Importing them before that
-    // index finishes evaluating throws, and the built-in TTS extension never
-    // starts. The audio element is appended at the end of its init.
-    await waitForBuiltinTts();
-    const indexUrl = new URL('../../tts/index.js', import.meta.url);
+    // The audio element is appended at the end of TTS init, so the live entry
+    // has finished evaluating. Importing a provider before that re-runs the entry.
+    const ready = await waitForBuiltinTts();
+    if (!ready) {
+        statusState.hookReason = 'tts audio element missing';
+    }
+    let entry;
+    try {
+        entry = await discoverTtsEntry();
+    } catch (error) {
+        statusState.hookReason = `no tts entry (${shortError(error)})`;
+        renderStatus();
+        return;
+    }
+    entryFile = entry.file;
     let source = '';
     try {
-        const response = await fetch(indexUrl);
-        if (response.ok) {
-            source = await response.text();
+        const response = await fetch(entry.href, { cache: 'no-store' });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
         }
+        source = await response.text();
     } catch (error) {
-        log('failed to read built-in TTS source', error);
+        statusState.hookReason = `read ${entry.file} failed: ${shortError(error)}`;
+        renderStatus();
+        log('failed to read built-in TTS source', entry.href, error);
+        return;
     }
+    // Text only. Importing this URL would evaluate a second copy of the entry.
     state.skipIndentedCode = sourceSkipsIndentedCode(source);
-    const specs = new Set(providerImportSpecifiers(source));
-    for (const spec of specs) {
+    const urls = resolveProviderModuleUrls(entry.href, source);
+    if (!urls.length) {
+        statusState.hookReason = `${entry.file} has no provider imports`;
+        renderStatus();
+        return;
+    }
+    /** @type {string[]} */
+    const failures = [];
+    for (const href of urls) {
         try {
-            const loaded = await import(new URL(spec, indexUrl.href));
+            const loaded = await import(href);
+            let found = false;
             for (const value of Object.values(loaded)) {
                 if (typeof value === 'function' && typeof value.prototype?.generateTts === 'function') {
                     wrapProviderClass(value);
+                    found = true;
                 }
             }
+            if (!found) {
+                failures.push(`${href.split('/').pop()}: no generateTts export`);
+            }
         } catch (error) {
-            log('provider import failed', spec, error);
+            failures.push(`${href.split('/').pop()}: ${shortError(error)}`);
+            log('provider import failed', href, error);
         }
     }
-    log('hooks installed', { providers: specs.size, skipIndentedCode: state.skipIndentedCode });
+    if (state.wrappedProviders === 0) {
+        const extra = failures.length > 1 ? ` (+${failures.length - 1})` : '';
+        statusState.hookReason = `${failures[0] || 'no generateTts export'}${extra}`;
+    } else {
+        statusState.hookReason = '';
+    }
+    renderStatus();
+    log('hooks installed', {
+        entry: entry.file,
+        providers: urls.length,
+        wrapped: state.wrappedProviders,
+        skipIndentedCode: state.skipIndentedCode,
+    });
 }
 
 function bindSettings(root) {
@@ -549,6 +677,8 @@ jQuery(async () => {
     try {
         await init();
     } catch (error) {
+        statusState.hookReason = `init failed: ${shortError(error)}`;
+        renderStatus();
         console.error('[tts-prefetch] init failed', error);
     }
 });
