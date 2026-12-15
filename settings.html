@@ -18,14 +18,19 @@
             <div class="tts_block">
                 <label for="tts_prefetch_concurrency">同时合成数 / Concurrency</label>
                 <input id="tts_prefetch_concurrency" class="text_pole" type="number" min="1" max="4" step="1" />
-                <small>1 到 4，默认 2。数字是同时进行的合成请求数，不是一次性把整条消息都请求完。Range 1–4, default 2. This caps in-flight requests.</small>
+                <small>1 到 4，默认 2。同时进行的请求最多再加 1 个补发或重试。Range 1–4, default 2. One extra in-flight request is allowed for a hedge or retry.</small>
+            </div>
+            <div class="tts_block">
+                <label for="tts_prefetch_hedge">慢请求补发 / Hedge after (seconds)</label>
+                <input id="tts_prefetch_hedge" class="text_pole" type="number" min="5" max="60" step="1" />
+                <small>一个请求超过这个时间还没返回，就再发一次同样的文本和声音，谁先返回有效音频用谁。失败、HTTP 错误或空音频会立刻重试一次。默认 12，范围 5–60。A stalled request is duplicated after this many seconds. A failure, HTTP error, or empty audio is retried once immediately. Default 12, range 5–60.</small>
             </div>
             <div class="tts_block">
                 <label class="checkbox_label" for="tts_prefetch_debug">
                     <input id="tts_prefetch_debug" type="checkbox" />
                     <span>调试日志 / Debug log</span>
                 </label>
-                <div id="tts_prefetch_status">hooks: 0 wrapped, worker: no, last: —</div>
+                <div id="tts_prefetch_status">hooks: 0 wrapped, worker: no, last: —, hedge: 0, retry: 0</div>
             </div>
         </div>
     </div>

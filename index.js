@@ -20,6 +20,7 @@ import { invokeProviderGenerate, providerGenerateBypassed } from './lib/audio-ca
 import { armAudioQueue } from './lib/audio-guard.js';
 import { captureBrowserTtsState } from './lib/capture.js';
 import { clampConcurrency, createPrefetchController } from './lib/controller.js';
+import { clampHedgeSeconds } from './lib/hedge.js';
 import { isTtsWorkerInterval, playbackKickAction, workerMissReason } from './lib/playback-kick.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
 import {
@@ -43,6 +44,8 @@ const statusState = {
     workerReason: '',
     hookReason: 'waiting for tts',
     last: '—',
+    hedges: 0,
+    retries: 0,
 };
 
 const stashByProvider = new WeakMap();
@@ -78,6 +81,10 @@ function rememberStatus(kind) {
         statusState.last = 'prefetch';
     } else if (kind === 'no queue') {
         statusState.last = 'no queue';
+    } else if (kind === 'hedge') {
+        statusState.hedges += 1;
+    } else if (kind === 'retry') {
+        statusState.retries += 1;
     }
     renderStatus();
 }
@@ -93,6 +100,8 @@ function renderStatus() {
         worker: statusState.worker,
         workerReason: statusState.workerReason,
         last: statusState.last,
+        hedges: statusState.hedges,
+        retries: statusState.retries,
     });
 }
 
@@ -145,6 +154,7 @@ function ensureSettings() {
         settings.enabled = true;
     }
     settings.concurrency = clampConcurrency(settings.concurrency ?? 2);
+    settings.hedgeSeconds = clampHedgeSeconds(settings.hedgeSeconds ?? 12);
     settings.debug = Boolean(settings.debug);
     return settings;
 }
@@ -292,6 +302,7 @@ async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
         voiceId,
         voiceMapKey,
         concurrency: settings.concurrency,
+        hedgeMs: settings.hedgeSeconds * 1000,
         narrateByParagraphs: Boolean(ttsSettings.narrate_by_paragraphs),
         multiVoice: Boolean(ttsSettings.multi_voice_enabled),
         allowName2Display: Boolean(power_user?.allow_name2_display),
@@ -554,6 +565,7 @@ function bindSettings(root) {
     const settings = ensureSettings();
     const enabled = root.querySelector('#tts_prefetch_enabled');
     const concurrency = root.querySelector('#tts_prefetch_concurrency');
+    const hedge = root.querySelector('#tts_prefetch_hedge');
     const debug = root.querySelector('#tts_prefetch_debug');
     if (enabled) {
         enabled.checked = settings.enabled;
@@ -571,6 +583,15 @@ function bindSettings(root) {
             const next = clampConcurrency(concurrency.value);
             concurrency.value = String(next);
             ensureSettings().concurrency = next;
+            saveSettingsDebounced();
+        });
+    }
+    if (hedge) {
+        hedge.value = String(settings.hedgeSeconds);
+        hedge.addEventListener('change', () => {
+            const next = clampHedgeSeconds(hedge.value);
+            hedge.value = String(next);
+            ensureSettings().hedgeSeconds = next;
             saveSettingsDebounced();
         });
     }

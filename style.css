@@ -8,7 +8,8 @@
     margin-top: 0.25rem;
 }
 
-#tts_prefetch_concurrency {
+#tts_prefetch_concurrency,
+#tts_prefetch_hedge {
     width: 5rem;
 }
 

@@ -239,7 +239,7 @@ test('TauriTavern provider URLs follow the live tauri script, not the tt-ext fet
         worker: false,
         workerReason: 'stack empty',
         last: '—',
-    }), 'hooks: 0 wrapped (edge-zh2.js: Cannot access EdgeTtsProvider before initialization), worker: no (stack empty), last: —');
+    }), 'hooks: 0 wrapped (edge-zh2.js: Cannot access EdgeTtsProvider before initialization), worker: no (stack empty), last: —, hedge: 0, retry: 0');
 });
 
 test('an in-flight provider call leaves the wrapper open for the queue', async () => {

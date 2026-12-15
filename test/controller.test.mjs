@@ -243,3 +243,61 @@ test('a disabled upcoming voice is skipped without a provider call', async () =>
     assert.equal(await textOf(first), 'Keep');
     assert.deepEqual(calls.sort(), ['Keep', 'Next']);
 });
+
+test('a stalled paragraph is hedged once and in-flight calls stay at concurrency plus one', async () => {
+    const logs = [];
+    const controller = createPrefetchController({ log: (kind) => logs.push(kind) });
+    let active = 0;
+    let maxActive = 0;
+    let alpha = 0;
+    let releaseAlpha;
+    const hung = new Promise(resolve => {
+        releaseAlpha = resolve;
+    });
+    const calls = [];
+    async function callOriginal(text, voiceId) {
+        calls.push(`${text}:${voiceId}`);
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        try {
+            if (text === 'Alpha') {
+                alpha += 1;
+                if (alpha === 1) {
+                    await hung;
+                    return responseFor('stale');
+                }
+                return responseFor('fresh');
+            }
+            await delay(80);
+            return responseFor(text);
+        } finally {
+            active -= 1;
+        }
+    }
+    const result = await controller.onGenerate({
+        provider: {},
+        text: 'Alpha',
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+        concurrency: 2,
+        hedgeMs: 40,
+        narrateByParagraphs: true,
+        queue: [
+            { segmentText: 'Beta', segmentType: 'other', name: 'Bot' },
+            { segmentText: 'Gamma', segmentType: 'other', name: 'Bot' },
+        ],
+        currentJob: { name: 'Bot' },
+        callOriginal,
+        expandJob: async job => [{ text: job.segmentText, name: job.name, segmentType: job.segmentType }],
+        resolveVoice: async () => ({ voiceId: 'v', voiceMapKey: 'Bot' }),
+    });
+    assert.equal(await textOf(result), 'fresh');
+    assert.equal(alpha, 2);
+    assert.deepEqual(calls.filter(entry => entry.startsWith('Alpha')), ['Alpha:v', 'Alpha:v']);
+    assert.equal(logs.includes('hedge'), true);
+    assert.equal(calls.some(entry => entry.startsWith('Gamma')), false);
+    assert.equal(maxActive, 3);
+    releaseAlpha();
+    await delay(20);
+    assert.equal(alpha, 2);
+});
