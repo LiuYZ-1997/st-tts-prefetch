@@ -25,6 +25,7 @@ import { installOnEndedSetter, isTtsWorkerInterval, playbackKickAction, workerMi
 import { installProviderBindCapture, looksLikeTtsProvider } from './lib/provider-bind.js';
 import { streamingPieces, streamPrefetchAllowed } from './lib/stream-prefetch.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
+import { classifyHiddenJob, stripOrphanHiddenTags } from './lib/hidden-blocks.js';
 import {
     entryUrlFromPage,
     formatPrefetchStatus,
@@ -495,6 +496,91 @@ function wrapProviderClass(Provider) {
 /**
  * @param {Function} Provider
  */
+
+/**
+ * The queue filters a job before `processText`, so the text it receives has
+ * already lost the tags that identify a hidden block. Remember the raw
+ * argument of `generateTts` is not enough either: segmented jobs carry the
+ * processed text. The raw `mes` is read from the live job instead.
+ */
+function liveJobRawText() {
+    try {
+        const captured = captureBrowserTtsState();
+        const job = captured?.currentTtsJob;
+        if (!job) {
+            return null;
+        }
+        const raw = extension_settings.tts?.narrate_translated_only
+            ? (job.extra?.display_text || job.mes)
+            : job.mes;
+        return raw == null ? null : String(raw);
+    } catch {
+        return null;
+    }
+}
+
+function chatMessageTexts(preferId) {
+    if (!Array.isArray(chat)) {
+        return [];
+    }
+    const texts = [];
+    if (Number.isInteger(preferId) && chat[preferId]?.mes) {
+        texts.push(String(chat[preferId].mes));
+    }
+    for (let i = chat.length - 1; i >= 0 && texts.length < 12; i--) {
+        const mes = chat[i]?.mes;
+        if (mes && !texts.includes(String(mes))) {
+            texts.push(String(mes));
+        }
+    }
+    return texts;
+}
+
+/**
+ * Drop hidden lines before the queue turns them into audio. Returning ''
+ * makes the built-in queue finish the job without calling `generateTts`.
+ */
+function filterHiddenForPlayback(provider, processed) {
+    try {
+        const tts = extension_settings.tts || {};
+        const captured = (() => {
+            try {
+                return captureBrowserTtsState();
+            } catch {
+                return null;
+            }
+        })();
+        const job = captured?.currentTtsJob || null;
+        const raw = liveJobRawText();
+        const messages = chatMessageTexts(job?.id);
+        const candidates = [];
+        if (raw != null) {
+            candidates.push(raw);
+        }
+        candidates.push(processed);
+        for (const candidate of candidates) {
+            const verdict = classifyHiddenJob(candidate, messages, tts);
+            if (verdict.hidden) {
+                statusState.hiddenSkipped = (statusState.hiddenSkipped || 0) + 1;
+                log('skip hidden', verdict.reason, candidate.slice(0, 60));
+                return '';
+            }
+        }
+        const stripped = stripOrphanHiddenTags(processed, messages, tts);
+        if (stripped !== String(processed).replace(/\s+/g, ' ').trim() && !stripped) {
+            statusState.hiddenSkipped = (statusState.hiddenSkipped || 0) + 1;
+            return '';
+        }
+        if (!stripped && String(processed).trim() && !/[\p{L}\p{N}]/u.test(processed)) {
+            return '';
+        }
+        return stripped;
+    } catch (error) {
+        log('hidden filter failed', error);
+        return processed;
+    }
+}
+
 function wrapProcessText(Provider) {
     if (Provider.prototype.__ttsProcessHooked) {
         return;
@@ -503,10 +589,14 @@ function wrapProcessText(Provider) {
     function wrappedProcessText(text) {
         const result = typeof original === 'function' ? original.call(this, text) : text;
         return Promise.resolve(result).then(processed => {
-            if (!this.__ttsPrefetchSkipStash) {
-                stashByProvider.set(this, processed == null ? '' : String(processed));
+            let value = processed == null ? '' : String(processed);
+            if (ensureSettings().enabled) {
+                value = filterHiddenForPlayback(this, value);
             }
-            return processed;
+            if (!this.__ttsPrefetchSkipStash) {
+                stashByProvider.set(this, value);
+            }
+            return value;
         });
     }
     wrappedProcessText.__ttsPrefetchWrapped = true;
