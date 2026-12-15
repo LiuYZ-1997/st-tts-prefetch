@@ -21,12 +21,13 @@ import { armAudioQueue } from './lib/audio-guard.js';
 import { captureBrowserTtsState } from './lib/capture.js';
 import { clampConcurrency, createPrefetchController } from './lib/controller.js';
 import { clampHedgeSeconds } from './lib/hedge.js';
-import { isTtsWorkerInterval, playbackKickAction, workerMissReason } from './lib/playback-kick.js';
+import { installOnEndedSetter, isTtsWorkerInterval, playbackKickAction, workerMissReason } from './lib/playback-kick.js';
 import { DEFAULT_VOICE_MARKER, expandTtsJob, voiceMapKeyFor } from './lib/text-prep.js';
 import {
     entryUrlFromPage,
     formatPrefetchStatus,
     manifestEntryFile,
+    noteQueueWait,
     resolveProviderModuleUrls,
     sourceSkipsIndentedCode,
     ttsEntryFromScriptSrc,
@@ -46,6 +47,12 @@ const statusState = {
     last: '—',
     hedges: 0,
     retries: 0,
+    hits: 0,
+    misses: 0,
+    prefetches: 0,
+    joins: 0,
+    joinWaits: [],
+    recent: [],
 };
 
 const stashByProvider = new WeakMap();
@@ -61,7 +68,7 @@ void learnEntryFile();
 
 const controller = createPrefetchController({
     log: (...args) => {
-        rememberStatus(args[0]);
+        rememberStatus(args);
         log(...args);
     },
 });
@@ -72,19 +79,23 @@ function log(...args) {
     }
 }
 
-function rememberStatus(kind) {
+function rememberStatus(args) {
+    const kind = args[0];
     if (kind === 'synthesize') {
         statusState.last = 'miss';
     } else if (kind === 'cache hit') {
         statusState.last = 'hit';
     } else if (kind === 'prefetch') {
         statusState.last = 'prefetch';
+        statusState.prefetches += 1;
     } else if (kind === 'no queue') {
         statusState.last = 'no queue';
     } else if (kind === 'hedge') {
         statusState.hedges += 1;
     } else if (kind === 'retry') {
         statusState.retries += 1;
+    } else if (kind === 'queue-wait') {
+        noteQueueWait(statusState, args[1], args[2]);
     }
     renderStatus();
 }
@@ -102,6 +113,12 @@ function renderStatus() {
         last: statusState.last,
         hedges: statusState.hedges,
         retries: statusState.retries,
+        hits: statusState.hits,
+        misses: statusState.misses,
+        prefetches: statusState.prefetches,
+        joins: statusState.joins,
+        joinWaits: statusState.joinWaits,
+        recent: statusState.recent,
     });
 }
 
@@ -124,7 +141,20 @@ function installTtsWorkerCapture() {
         const id = original.call(this, fn, delay, ...args);
         try {
             const stack = new Error().stack || '';
-            if (!workerTick && typeof fn === 'function' && isTtsWorkerInterval(delay, stack, entryFile)) {
+            let callbackSource = '';
+            try {
+                callbackSource = typeof fn === 'function' ? Function.prototype.toString.call(fn) : '';
+            } catch {
+                callbackSource = '';
+            }
+            const hint = {
+                callbackName: typeof fn === 'function' ? fn.name : '',
+                callbackSource,
+                ttsInitializing: ttsInitWindowOpen(),
+            };
+            // The last 1000ms match while TTS init is open is the worker. An
+            // earlier timer from another extension is replaced by that one.
+            if (typeof fn === 'function' && isTtsWorkerInterval(delay, stack, entryFile, hint) && (!workerTick || hint.ttsInitializing)) {
                 workerTick = () => fn(...args);
                 statusState.worker = true;
                 statusState.workerReason = '';
@@ -143,6 +173,19 @@ function installTtsWorkerCapture() {
         return id;
     };
     globalThis.__ttsPrefetchInterval = true;
+}
+
+function ttsInitWindowOpen() {
+    try {
+        if (typeof document === 'undefined' || !document.getElementById) {
+            return false;
+        }
+        const settingsReady = Boolean(document.getElementById('tts_enabled') || document.getElementById('tts_container'));
+        const audioMounted = Boolean(document.getElementById('tts_audio'));
+        return settingsReady && !audioMounted;
+    } catch {
+        return false;
+    }
 }
 
 function ensureSettings() {
@@ -224,6 +267,24 @@ function installAudioCaptureOn(proto) {
         }
         return originalAdd.call(this, type, listener, options);
     };
+    installOnEndedSetter(proto, (element, listener) => {
+        if (element?.id !== 'tts_audio') {
+            return;
+        }
+        ttsAudio = element;
+        // The property handler on TauriTavern closes over one job. Calling it
+        // again from the kick completes that job. The worker only looks at the
+        // queue. The browser still invokes `listener` through the original setter.
+        endedHandler = function kickFromOnEnded(event) {
+            if (typeof workerTick === 'function') {
+                workerTick();
+                return;
+            }
+            if (element.ended) {
+                listener.call(element, event);
+            }
+        };
+    });
     const originalPlay = proto.play;
     if (typeof originalPlay === 'function') {
         proto.play = function patchedPlay(...args) {

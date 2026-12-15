@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPrefetchController } from '../lib/controller.js';
-import { isTtsWorkerInterval, playbackKickAction, shouldKickPlayback, workerMissReason } from '../lib/playback-kick.js';
+import { installOnEndedSetter, isTtsWorkerInterval, playbackKickAction, shouldKickPlayback, workerMissReason } from '../lib/playback-kick.js';
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -170,4 +170,48 @@ test('the first clip uses the worker timer when the ended handler does not exist
     assert.equal(isTtsWorkerInterval(1000, 'at init (http://127.0.0.1:8000/scripts/extensions/tts/index.js:1633:5)', 'index-zh2.js'), false);
     assert.equal(isTtsWorkerInterval(1000, 'init@tauri://localhost/scripts/extensions/tts/index.js:1633:5', 'index.js'), true);
     assert.equal(workerMissReason(''), 'stack empty');
+    const iosStack = 'patchedSetInterval@tauri://localhost/scripts/extensions/third-party/tts-prefetch/index.js:126:36 _k@tauri://localhost/script.js:1:1';
+    assert.equal(isTtsWorkerInterval(1000, iosStack, 'index.js'), false);
+    assert.equal(isTtsWorkerInterval(1000, iosStack, 'index.js', { callbackName: 'bound update' }), true);
+    assert.equal(isTtsWorkerInterval(1000, iosStack, 'index.js', {
+        ttsInitializing: true,
+        callbackSource: 'function () { [native code] }',
+    }), true);
+    assert.equal(isTtsWorkerInterval(1000, iosStack, 'index.js', {
+        ttsInitializing: true,
+        callbackName: 'onPeriodicMessageGenerationTick',
+        callbackSource: 'function () { [native code] }',
+    }), false);
+    assert.equal(isTtsWorkerInterval(1000, iosStack, 'index.js', {
+        ttsInitializing: true,
+        callbackSource: '() => {}',
+    }), false);
+    assert.equal(isTtsWorkerInterval(2000, 'at init (/scripts/extensions/expressions/index.js:1:1)', '', { callbackName: 'bound update' }), false);
+});
+
+test('the onended setter still stores the listener', () => {
+    const proto = {};
+    Object.defineProperty(proto, 'onended', {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this._ended;
+        },
+        set(value) {
+            this._ended = value;
+        },
+    });
+    const seen = [];
+    assert.equal(installOnEndedSetter(proto, (element, listener) => seen.push([element.id, listener])), true);
+    const audio = Object.create(proto);
+    audio.id = 'tts_audio';
+    const handler = () => {};
+    audio.onended = handler;
+    assert.equal(audio.onended, handler);
+    assert.deepEqual(seen, [['tts_audio', handler]]);
+    const preview = Object.create(proto);
+    preview.id = 'other';
+    const previewHandler = () => {};
+    preview.onended = previewHandler;
+    assert.equal(preview.onended, previewHandler);
 });

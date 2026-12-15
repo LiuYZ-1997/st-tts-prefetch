@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequestSlots, withHedge } from '../lib/hedge.js';
+import { createRequestSlots, shouldHedge, withHedge } from '../lib/hedge.js';
 
 function wav(text) {
     return new Response(new Blob([text], { type: 'audio/wav' }), {
@@ -113,6 +113,54 @@ test('the slower response is ignored after valid audio wins', async () => {
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(await audioText(packed), 'winner');
     assert.equal(calls, 2);
+});
+
+test('a slow median skips the hedge and an error is still retried', async () => {
+    assert.equal(shouldHedge([20000], 12000), true);
+    assert.equal(shouldHedge([20000, 18000], 12000), true);
+    assert.equal(shouldHedge([15000, 18000, 20000], 12000), false);
+    assert.equal(shouldHedge([3000, 68000, 5000], 12000), true);
+    assert.equal(shouldHedge([100, 200, 150, 180], 12000), true);
+
+    let calls = 0;
+    let release;
+    const hung = new Promise(resolve => {
+        release = resolve;
+    });
+    const events = [];
+    const pending = withHedge({
+        timeoutMs: 30,
+        acquire: openSlots(2).acquire,
+        allowHedge: () => false,
+        onExtra: (kind) => events.push(kind),
+        call: () => {
+            calls += 1;
+            return hung;
+        },
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(calls, 1);
+    assert.deepEqual(events, []);
+    release(wav('late'));
+    assert.equal(await audioText(await pending), 'late');
+
+    calls = 0;
+    const retried = await withHedge({
+        timeoutMs: 5000,
+        acquire: openSlots(2).acquire,
+        allowHedge: () => false,
+        onExtra: (kind) => events.push(kind),
+        call: () => {
+            calls += 1;
+            if (calls === 1) {
+                throw new Error('HTTP 500');
+            }
+            return wav('ok');
+        },
+    });
+    assert.equal(await audioText(retried), 'ok');
+    assert.equal(calls, 2);
+    assert.deepEqual(events, ['retry']);
 });
 
 test('extra in-flight requests stop at concurrency plus one', async () => {

@@ -301,3 +301,94 @@ test('a stalled paragraph is hedged once and in-flight calls stay at concurrency
     await delay(20);
     assert.equal(alpha, 2);
 });
+
+test('a queue request records a miss, a join, or a hit', async () => {
+    const events = [];
+    const controller = createPrefetchController({ log: (...args) => events.push(args) });
+    let releaseBeta;
+    const betaGate = new Promise(resolve => {
+        releaseBeta = resolve;
+    });
+    async function callOriginal(text) {
+        if (text === 'Beta') {
+            await betaGate;
+        }
+        return responseFor(text);
+    }
+    const request = {
+        provider: {},
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+        concurrency: 2,
+        hedgeMs: 60000,
+        narrateByParagraphs: true,
+        callOriginal,
+        expandJob: async job => [{ text: job.segmentText, name: job.name, segmentType: job.segmentType }],
+        resolveVoice: async () => ({ voiceId: 'v', voiceMapKey: 'Bot' }),
+    };
+    await controller.onGenerate({
+        ...request,
+        text: 'Alpha',
+        queue: [{ segmentText: 'Beta', segmentType: 'other', name: 'Bot' }],
+        currentJob: { name: 'Bot' },
+    });
+    const firstWait = events.filter(entry => entry[0] === 'queue-wait');
+    assert.equal(firstWait.length, 1);
+    assert.equal(firstWait[0][1], 'miss');
+    assert.equal(events.filter(entry => entry[0] === 'prefetch').length, 1);
+
+    const joined = controller.onGenerate({
+        ...request,
+        text: 'Beta',
+        queue: [],
+        currentJob: { name: 'Bot' },
+    });
+    await delay(30);
+    releaseBeta();
+    await joined;
+    const secondWait = events.filter(entry => entry[0] === 'queue-wait');
+    assert.equal(secondWait[1][1], 'join');
+    assert.ok(secondWait[1][2] >= 20);
+
+    await controller.onGenerate({
+        ...request,
+        text: 'Beta',
+        queue: [],
+        currentJob: { name: 'Bot' },
+    });
+    const thirdWait = events.filter(entry => entry[0] === 'queue-wait');
+    assert.equal(thirdWait[2][1], 'hit');
+    assert.ok(thirdWait[2][2] < 50);
+});
+
+test('hedging stops once recent requests are slower than the timeout', async () => {
+    const calls = [];
+    const controller = createPrefetchController();
+    async function callOriginal(text) {
+        calls.push(text);
+        await delay(70);
+        return responseFor(text);
+    }
+    const base = {
+        provider: {},
+        voiceId: 'v',
+        voiceMapKey: 'Bot',
+        concurrency: 1,
+        hedgeMs: 40,
+        narrateByParagraphs: true,
+        queue: [],
+        currentJob: { name: 'Bot' },
+        callOriginal,
+        expandJob: async () => [],
+        resolveVoice: async () => ({ voiceId: 'v', voiceMapKey: 'Bot' }),
+    };
+    await controller.onGenerate({ ...base, text: 'Alpha' });
+    await controller.onGenerate({ ...base, text: 'Beta' });
+    await delay(40);
+    const before = calls.length;
+    await controller.onGenerate({ ...base, text: 'Gamma' });
+    await delay(80);
+    assert.ok(calls.filter(text => text === 'Alpha').length >= 2);
+    assert.equal(calls.filter(text => text === 'Gamma').length, 1);
+    assert.equal(calls.length, before + 1);
+});

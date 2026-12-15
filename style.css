@@ -18,6 +18,6 @@
     margin-top: 0.4rem;
     font-size: 0.85em;
     opacity: 0.9;
-    white-space: normal;
+    white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
