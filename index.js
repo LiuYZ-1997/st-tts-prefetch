@@ -403,6 +403,7 @@ async function handleGenerate(provider, original, text, voiceId, voiceMapKey) {
         queue: captured?.ttsJobQueue || null,
         currentJob: captured?.currentTtsJob || null,
         rvcEnabled: Boolean(extension_settings.rvc?.enabled && typeof globalThis.rvcVoiceConversion === 'function'),
+        translatedOnly: Boolean(ttsSettings.narrate_translated_only),
         callOriginal: (nextText, nextVoiceId, nextVoiceMapKey) => {
             return invokeProviderGenerate(provider, original, nextText, nextVoiceId, nextVoiceMapKey);
         },
@@ -427,7 +428,15 @@ function expandJob(provider, job) {
             if (typeof provider.processText !== 'function') {
                 return value;
             }
-            return provider.processText(value);
+            const raw = ttsSettings.narrate_translated_only
+                ? (job?.extra?.display_text || job?.mes)
+                : job?.mes;
+            provider.__ttsPrefetchRawOverride = { raw: raw == null ? null : String(raw), id: job?.id ?? null };
+            try {
+                return provider.processText(value);
+            } finally {
+                provider.__ttsPrefetchRawOverride = null;
+            }
         },
     }).finally(() => {
         provider.__ttsPrefetchSkipStash -= 1;
@@ -540,7 +549,7 @@ function chatMessageTexts(preferId) {
  * Drop hidden lines before the queue turns them into audio. Returning ''
  * makes the built-in queue finish the job without calling `generateTts`.
  */
-function filterHiddenForPlayback(provider, processed) {
+function filterHiddenForPlayback(provider, processed, override = null) {
     try {
         const tts = extension_settings.tts || {};
         const captured = (() => {
@@ -551,8 +560,10 @@ function filterHiddenForPlayback(provider, processed) {
             }
         })();
         const job = captured?.currentTtsJob || null;
-        const raw = liveJobRawText();
-        const messages = chatMessageTexts(job?.id);
+        // Prefetch expands queued jobs that are not the live one: classify
+        // them by their own raw text, not by the job that is playing.
+        const raw = override ? override.raw : liveJobRawText();
+        const messages = chatMessageTexts(override ? override.id : job?.id);
         const candidates = [];
         if (raw != null) {
             candidates.push(raw);
@@ -566,8 +577,13 @@ function filterHiddenForPlayback(provider, processed) {
                 return '';
             }
         }
-        const stripped = stripOrphanHiddenTags(processed, messages, tts);
-        if (stripped !== String(processed).replace(/\s+/g, ' ').trim() && !stripped) {
+        let stripped = stripOrphanHiddenTags(processed, messages, tts);
+        if (stripped.includes('\n')) {
+            // Several lines left (whole-message job): drop the hidden ones.
+            const kept = stripped.split('\n').filter(line => !classifyHiddenJob(line, messages, tts).hidden);
+            stripped = kept.join('\n');
+        }
+        if (!stripped && String(processed).trim()) {
             statusState.hiddenSkipped = (statusState.hiddenSkipped || 0) + 1;
             return '';
         }
@@ -587,11 +603,13 @@ function wrapProcessText(Provider) {
     }
     const original = Provider.prototype.processText;
     function wrappedProcessText(text) {
+        // Read synchronously: expandJob sets it only around this call.
+        const override = this.__ttsPrefetchRawOverride || null;
         const result = typeof original === 'function' ? original.call(this, text) : text;
         return Promise.resolve(result).then(processed => {
             let value = processed == null ? '' : String(processed);
             if (ensureSettings().enabled) {
-                value = filterHiddenForPlayback(this, value);
+                value = filterHiddenForPlayback(this, value, override);
             }
             if (!this.__ttsPrefetchSkipStash) {
                 stashByProvider.set(this, value);
@@ -1000,7 +1018,13 @@ async function runStreamPrefetch(serial, generationEnded, force) {
 
 function processTextForStream(provider, value) {
     provider.__ttsPrefetchSkipStash = (provider.__ttsPrefetchSkipStash || 0) + 1;
-    const run = typeof provider.processText === 'function' ? provider.processText(value) : value;
+    provider.__ttsPrefetchRawOverride = { raw: null, id: null };
+    let run;
+    try {
+        run = typeof provider.processText === 'function' ? provider.processText(value) : value;
+    } finally {
+        provider.__ttsPrefetchRawOverride = null;
+    }
     return Promise.resolve(run).finally(() => {
         provider.__ttsPrefetchSkipStash -= 1;
     });
